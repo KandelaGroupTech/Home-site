@@ -16,7 +16,7 @@ const companies: CompanyProfile[] = [
     },
     {
         id: '2',
-        name: 'Dunmore Bay Advisory',
+        name: 'First Deal Partners',
         description: 'An on-demand deal execution advisory firm helping ETA searchers screen, finance, and close lower middle-market business acquisitions.',
         icon: Briefcase,
         href: 'https://advisory.thekandelagroup.com',
