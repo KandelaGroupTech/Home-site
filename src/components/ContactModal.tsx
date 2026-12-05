@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X, Send, Check, Upload, Paperclip, Loader2 } from 'lucide-react';
-import emailjs from '@emailjs/browser';
 import { storage } from '../lib/firebase';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { assessContact, type Attachment } from '../lib/contactGuard';
+import { submitContact } from '../lib/submitContact';
+import { ContactGuards, readHoneypot, turnstileEnabled, type ContactGuardsHandle } from './ContactGuards';
 
 interface ContactModalProps {
   isOpen: boolean;
@@ -32,10 +34,19 @@ const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) => {
   const [files, setFiles] = useState<File[]>([]);
   const [isSuccess, setIsSuccess] = useState(false);
   const [isSending, setIsSending] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+  const [honeypot, setHoneypot] = useState('');
+  const [openedAt, setOpenedAt] = useState(() => Date.now());
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const guardsRef = useRef<ContactGuardsHandle>(null);
 
   useEffect(() => {
     if (isOpen) {
       setIsVisible(true);
+      setOpenedAt(Date.now());
+      setHoneypot('');
+      setTurnstileToken('');
+      setSubmitError('');
       document.body.style.overflow = 'hidden';
     } else {
       const timer = setTimeout(() => setIsVisible(false), 300);
@@ -47,6 +58,8 @@ const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) => {
         setErrors({});
         setIsSuccess(false);
         setFiles([]);
+        setSubmitError('');
+        setHoneypot('');
       }, 300);
 
       return () => {
@@ -92,49 +105,72 @@ const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) => {
     return isValid;
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (validateForm()) {
-      setIsSending(true);
-      
-      try {
-        // Upload attachments
-        const attachmentUrls: string[] = [];
-        for (const file of files) {
-          const fileRef = ref(storage, `public_contact_attachments/${formData.name.replace(/\s+/g, '_')}_${Date.now()}_${file.name}`);
-          const snap = await uploadBytes(fileRef, file);
-          const url = await getDownloadURL(snap.ref);
-          attachmentUrls.push(`${file.name}: ${url}`);
-        }
+    setSubmitError('');
+    if (!validateForm()) return;
 
-        let messageContent = formData.message;
-        if (attachmentUrls.length > 0) {
-          messageContent += `\n\nATTACHMENTS:\n${attachmentUrls.join('\n')}`;
-        }
+    const trap = readHoneypot(e.currentTarget, honeypot);
+    const decision = assessContact({
+      name: formData.name,
+      email: formData.email,
+      message: formData.message,
+      kdg_hp: trap,
+      openedAt,
+    }, Date.now());
 
-        await emailjs.send(
-          import.meta.env.VITE_EMAILJS_SERVICE_ID,
-          import.meta.env.VITE_EMAILJS_TEMPLATE_ID,
-          {
-            name: formData.name,
-            email: formData.email,
-            message: messageContent,
-          },
-          import.meta.env.VITE_EMAILJS_PUBLIC_KEY
-        );
-        
-        setIsSuccess(true);
-        setFiles([]);
-        // Close modal after a delay
-        setTimeout(() => {
-          onClose();
-        }, 2500);
-      } catch (error) {
-        console.error("Failed to send email:", error);
-        alert("There was an error sending your message. Please try again later.");
-      } finally {
-        setIsSending(false);
+    if (decision.action === 'drop') {
+      setIsSuccess(true);
+      setTimeout(() => onClose(), 2500);
+      return;
+    }
+    if (decision.action === 'reject') {
+      setSubmitError(decision.error);
+      return;
+    }
+    if (turnstileEnabled() && !turnstileToken) {
+      setSubmitError('Still checking your browser. Please try again in a moment.');
+      return;
+    }
+
+    setIsSending(true);
+
+    try {
+      const attachmentUrls: Attachment[] = [];
+      for (const file of files) {
+        const fileRef = ref(storage, `public_contact_attachments/${formData.name.replace(/\s+/g, '_')}_${Date.now()}_${file.name}`);
+        const snap = await uploadBytes(fileRef, file);
+        const url = await getDownloadURL(snap.ref);
+        attachmentUrls.push({ name: file.name, url });
       }
+
+      const result = await submitContact({
+        name: formData.name,
+        email: formData.email,
+        message: formData.message,
+        honeypot: trap,
+        openedAt,
+        turnstileToken,
+        attachmentUrls,
+      });
+
+      if (!result.ok) {
+        setSubmitError(result.error);
+        guardsRef.current?.reset();
+        return;
+      }
+
+      setIsSuccess(true);
+      setFiles([]);
+      setTimeout(() => {
+        onClose();
+      }, 2500);
+    } catch (error) {
+      console.error('Failed to send email:', error);
+      setSubmitError('There was an error sending your message. Please try again later.');
+      guardsRef.current?.reset();
+    } finally {
+      setIsSending(false);
     }
   };
 
@@ -152,14 +188,15 @@ const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) => {
 
   return (
     <div 
-      className={`fixed inset-0 z-50 flex items-center justify-center p-4 transition-all duration-300 ${isOpen ? 'opacity-100 backdrop-blur-sm' : 'opacity-0 backdrop-blur-none pointer-events-none'}`}
+      className={`fixed inset-0 z-50 overflow-y-auto transition-all duration-300 ${isOpen ? 'opacity-100 backdrop-blur-sm' : 'opacity-0 backdrop-blur-none pointer-events-none'}`}
     >
       {/* Backdrop */}
       <div 
-        className="absolute inset-0 bg-slate-950/80 transition-opacity duration-300"
+        className="fixed inset-0 bg-slate-950/80 transition-opacity duration-300"
         onClick={onClose}
       />
 
+      <div className="relative flex min-h-full items-center justify-center p-4">
       {/* Modal Content */}
       <div 
         className={`relative w-full max-w-lg bg-[#0a0f1e] border border-white/10 shadow-2xl p-8 md:p-10 transition-all duration-500 ease-out transform ${isOpen ? 'translate-y-0 opacity-100 scale-100' : 'translate-y-8 opacity-0 scale-95'}`}
@@ -188,7 +225,18 @@ const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) => {
               Interested in working with The Kandela Group? Send us a message.
             </p>
 
-            <form className="space-y-5" onSubmit={handleSubmit}>
+            <form className="relative space-y-5" onSubmit={handleSubmit}>
+              <ContactGuards
+                ref={guardsRef}
+                active={isOpen && !isSuccess}
+                honeypot={honeypot}
+                onHoneypot={setHoneypot}
+                onToken={setTurnstileToken}
+                theme="dark"
+              />
+              {submitError && (
+                <p className="text-sm text-red-400 font-light" role="alert">{submitError}</p>
+              )}
               <div className="space-y-1">
                 <label className="text-xs uppercase tracking-wider text-slate-500 font-medium">Name</label>
                 <input 
@@ -299,6 +347,7 @@ const ContactModal: React.FC<ContactModalProps> = ({ isOpen, onClose }) => {
             </form>
           </>
         )}
+      </div>
       </div>
     </div>
   );

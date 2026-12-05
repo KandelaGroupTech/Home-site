@@ -48,3 +48,22 @@ All automated emails are routed through a Firestore `mail` collection and dispat
 3. Run `npm install` in the `/functions` directory.
 4. Ensure `.env.local` contains `VITE_GOOGLE_MAPS_API_KEY`.
 5. Run `npm run dev` to start the Vite development server.
+
+## Contact form
+
+The public "Get in Touch" form and the investor "Contact Us" form both post to `/api/contact`. That Vercel function is what calls EmailJS, and only after the submission passes a hidden honeypot, a 3-second minimum, a gibberish check, and Cloudflare Turnstile when the keys below are set. Until the keys exist, the form still sends and the other checks stay on.
+
+Copy `.env.example` for the variable names. The plain-English setup steps:
+
+1. In the [Cloudflare dashboard](https://dash.cloudflare.com/), open Turnstile and add a widget. Choose **Managed**. Add the hostnames the site is served on, including `home-site-psi.vercel.app`, the production domain, and `localhost`. Copy the site key and the secret key.
+2. In the [EmailJS security page](https://dashboard.emailjs.com/admin/account/security), copy the private key. Do not turn on strict mode yet.
+3. In the Vercel project for this site, open Settings → Environment Variables and add:
+   - `VITE_TURNSTILE_SITE_KEY` — the Turnstile site key. This one is public and is baked into the site at build time.
+   - `TURNSTILE_SECRET_KEY` — the Turnstile secret. Server only. Do not prefix it with `VITE_`.
+   - `EMAILJS_PRIVATE_KEY` — the EmailJS private key. Server only.
+   - The function already reads the existing `VITE_EMAILJS_SERVICE_ID`, `VITE_EMAILJS_TEMPLATE_ID`, and `VITE_EMAILJS_PUBLIC_KEY`. You can leave those as they are.
+4. On that same EmailJS security page, enable **Allow EmailJS API for non-browser applications**. The function calls EmailJS from Vercel, and EmailJS rejects that call until this is on. Then redeploy this project so the new `VITE_` value is included in the build.
+5. Send yourself a real message from the live form and confirm it arrives at `newdeals@thekandelagroup.com`.
+6. After that test works, enable **Use Private Key** (strict mode) on the EmailJS security page. Requests that only have the public key — including the key already visible in older copies of the site — then stop working. Also set the origin whitelist to this site's domains if the plan includes it, and keep EmailJS's IP rate limit on. The whitelist blocks other websites; the private key is what stops a script from calling EmailJS directly.
+
+If a real submission fails with a message that it could not be sent, the usual cause is step 4: non-browser API access is still off, or the private key is required and `EMAILJS_PRIVATE_KEY` is missing. Redeploy after any change to a `VITE_` variable.
