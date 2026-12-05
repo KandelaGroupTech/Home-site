@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { UserProfile } from '../types';
-import { Send, Check, Upload, X, Paperclip, FileText, Loader2 } from 'lucide-react';
-import emailjs from '@emailjs/browser';
+import { Check, Upload, X, Paperclip, Loader2 } from 'lucide-react';
 import { storage } from '../lib/firebase';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { assessContact, isGibberishMessage, type Attachment } from '../lib/contactGuard';
+import { submitContact } from '../lib/submitContact';
+import { ContactGuards, readHoneypot, turnstileEnabled, type ContactGuardsHandle } from './ContactGuards';
 
 interface Props {
     profile: UserProfile | null;
@@ -18,6 +20,10 @@ const InvestorContact: React.FC<Props> = ({ profile }) => {
     const [sending, setSending] = useState(false);
     const [sent, setSent] = useState(false);
     const [error, setError] = useState('');
+    const [honeypot, setHoneypot] = useState('');
+    const [openedAt, setOpenedAt] = useState(() => Date.now());
+    const [turnstileToken, setTurnstileToken] = useState('');
+    const guardsRef = useRef<ContactGuardsHandle>(null);
 
     const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         if (e.target.files) {
@@ -29,45 +35,78 @@ const InvestorContact: React.FC<Props> = ({ profile }) => {
         setFiles(prev => prev.filter((_, i) => i !== index));
     };
 
-    const handleSubmit = async (e: React.FormEvent) => {
+    const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
         e.preventDefault();
-        setSending(true);
         setError('');
 
+        const name = `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim() || 'Investor';
+        const email = profile?.email || '';
+        const trap = readHoneypot(e.currentTarget, honeypot);
+        if (isGibberishMessage(subject) || isGibberishMessage(comments)) {
+            setError('Please enter a real subject and message so we can reply.');
+            return;
+        }
+        const messageContent = `SUBJECT: ${subject}\n\nCOMMENTS:\n${comments}\n\nCALLBACK NUMBER: ${phone || 'Not provided'}`;
+        const decision = assessContact({
+            name,
+            email,
+            message: messageContent,
+            kdg_hp: trap,
+            openedAt,
+        }, Date.now());
+
+        if (decision.action === 'drop') {
+            setSent(true);
+            setTimeout(() => setSent(false), 4000);
+            return;
+        }
+        if (decision.action === 'reject') {
+            setError(decision.error);
+            return;
+        }
+        if (turnstileEnabled() && !turnstileToken) {
+            setError('Still checking your browser. Please try again in a moment.');
+            return;
+        }
+
+        setSending(true);
+
         try {
-            // Upload files to storage first
-            const attachmentUrls: string[] = [];
+            const attachmentUrls: Attachment[] = [];
             for (const file of files) {
                 const fileRef = ref(storage, `contact_attachments/${profile?.firstName || 'User'}_${Date.now()}_${file.name}`);
                 const snap = await uploadBytes(fileRef, file);
                 const url = await getDownloadURL(snap.ref);
-                attachmentUrls.push(`${file.name}: ${url}`);
+                attachmentUrls.push({ name: file.name, url });
             }
 
-            let messageContent = `SUBJECT: ${subject}\n\nCOMMENTS:\n${comments}\n\nCALLBACK NUMBER: ${phone || 'Not provided'}`;
-            if (attachmentUrls.length > 0) {
-                messageContent += `\n\nATTACHMENTS:\n${attachmentUrls.join('\n')}`;
+            const result = await submitContact({
+                name,
+                email,
+                message: messageContent,
+                honeypot: trap,
+                openedAt,
+                turnstileToken,
+                attachmentUrls,
+            });
+
+            if (!result.ok) {
+                setError(result.error);
+                guardsRef.current?.reset();
+                return;
             }
 
-            await emailjs.send(
-                import.meta.env.VITE_EMAILJS_SERVICE_ID,
-                import.meta.env.VITE_EMAILJS_TEMPLATE_ID,
-                {
-                    name: `${profile?.firstName} ${profile?.lastName}`,
-                    email: profile?.email,
-                    message: messageContent,
-                },
-                import.meta.env.VITE_EMAILJS_PUBLIC_KEY
-            );
-            
             setSent(true);
             setSubject('');
             setComments('');
             setFiles([]);
+            setHoneypot('');
+            setOpenedAt(Date.now());
             setTimeout(() => setSent(false), 4000);
         } catch (err) {
             console.error(err);
             setError('There was a problem sending your message. Please try again.');
+            guardsRef.current?.reset();
         } finally {
             setSending(false);
         }
@@ -103,7 +142,15 @@ const InvestorContact: React.FC<Props> = ({ profile }) => {
                         </button>
                     </div>
                 ) : (
-                    <form onSubmit={handleSubmit} className="space-y-6">
+                    <form onSubmit={handleSubmit} className="relative space-y-6">
+                        <ContactGuards
+                            ref={guardsRef}
+                            active={!sent}
+                            honeypot={honeypot}
+                            onHoneypot={setHoneypot}
+                            onToken={setTurnstileToken}
+                            theme="light"
+                        />
                         {error && (
                             <div className="p-3 bg-red-50 text-red-600 border border-red-200 rounded-md text-sm">
                                 {error}
